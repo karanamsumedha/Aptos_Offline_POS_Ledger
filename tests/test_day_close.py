@@ -28,6 +28,14 @@ def test_void_of_sale_on_closed_day_adjusts_next_open_day(pool):
     assert day(pool, "S1", TUE)[0] == -800
 
 
+def test_post_void_lands_on_sale_day_when_closer_lags(pool):
+    # Void happens Tuesday 03:00 but Monday has not been closed yet (closer behind): it must cancel Monday's sale.
+    ledger.ingest_batch(pool, [sale("s", 800, ts="2026-11-23T20:00:00+05:30")])
+    ledger.ingest_batch(pool, [void("v", "s", ts="2026-11-24T03:00:00+05:30")])
+    assert day(pool, "S1", MON)[0] == 0
+    assert day(pool, "S1", TUE) is None
+
+
 def test_orphan_return_resolved_after_its_day_closed(pool):
     ledger.ingest_batch(pool, [ret("r", "s-late", 300)])          # Monday return, sale unknown
     ledger.close_day(pool, "S1", MON)
