@@ -36,9 +36,10 @@ class Client:
 
     def call(self, method, path, **kw):
         last = None
-        for _ in range(8):
-            with self.lock:
-                i = next(self.rr)
+        with self.lock:
+            start = next(self.rr)
+        for attempt in range(10):
+            i = (start + attempt) % len(self.urls)      # fail over to the next replica on every retry
             try:
                 r = self.http.request(method, self.urls[i] + path, **kw)
                 if r.status_code < 500:
@@ -46,7 +47,7 @@ class Client:
                 last = RuntimeError(f"{r.status_code} {r.text[:200]}")
             except httpx.HTTPError as e:
                 last = e
-            time.sleep(0.2)
+            time.sleep(min(2.0, 0.05 * 2 ** attempt))
         raise RuntimeError(f"{method} {path} failed on all replicas: {last}")
 
 

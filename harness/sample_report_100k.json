@@ -1,0 +1,72 @@
+{
+  "config": {
+    "urls": "http://localhost:8001,http://localhost:8002",
+    "events": 100000,
+    "seed": 42,
+    "threads": 16,
+    "batch": 100,
+    "qps": 50,
+    "overspend_limit": 2000,
+    "out": "harness/out/report.json"
+  },
+  "checks": {
+    "store_day_totals_match": {
+      "ok": true,
+      "store_days": 1199,
+      "mismatches": [],
+      "expected_checksum": "dfdba1b97f65d383b723cee3ebb3954c8731178cd2123e47480f072d4f9ef12a",
+      "actual_checksum": "dfdba1b97f65d383b723cee3ebb3954c8731178cd2123e47480f072d4f9ef12a"
+    },
+    "closed_days_unchanged": {
+      "ok": true,
+      "violations": []
+    },
+    "no_partial_batch_visible": {
+      "ok": true,
+      "reads": 4713,
+      "achieved_qps": 50.5,
+      "mismatches": [],
+      "errors": 0,
+      "p95_ms": 5.8
+    },
+    "no_orphans_left_parked": {
+      "ok": true,
+      "parked": []
+    },
+    "conflicting_resends_rejected": {
+      "ok": true,
+      "count": 50
+    },
+    "loyalty_balances_converged": {
+      "ok": true,
+      "accounts": 500,
+      "negative_accounts": 74,
+      "mismatches": []
+    },
+    "giftcard_overspend_bounded_and_flagged": {
+      "ok": true,
+      "cards": 40,
+      "limit": 2000,
+      "max_overspend": 2000,
+      "cards_overspent": 34,
+      "violations": []
+    },
+    "rebuild_identical_sha256": {
+      "ok": true,
+      "events_replayed": 102212,
+      "totals_sha256": "7cf6caec344051f932bf17528b254f2603f2488c55ab40ab8bd6908a7e996a3a",
+      "all_read_models_sha256": "c3f210e684625323c800b2841bfeccf1e1920cb7401587ce32b3f781d5b9b63e"
+    }
+  },
+  "ingest": {
+    "seconds": 93.4,
+    "events_sent": 113087,
+    "events_per_s": 1211,
+    "statuses": {
+      "applied": 98026,
+      "duplicate": 12049,
+      "parked": 3012
+    }
+  },
+  "result": "PASS"
+}
