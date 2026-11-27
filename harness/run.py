@@ -34,11 +34,11 @@ class Client:
         self.http = httpx.Client(timeout=60, limits=httpx.Limits(max_connections=128))
         self.lock = threading.Lock()
 
-    def call(self, method, path, **kw):
+    def call(self, method, path, attempts=10, **kw):
         last = None
         with self.lock:
             start = next(self.rr)
-        for attempt in range(10):
+        for attempt in range(attempts):
             i = (start + attempt) % len(self.urls)      # fail over to the next replica on every retry
             try:
                 r = self.http.request(method, self.urls[i] + path, **kw)
@@ -264,7 +264,9 @@ def main():
         "cards_overspent": sum(1 for c in gift if c in flagged), "violations": gc_bad[:3]}
 
     h_before = client.call("GET", "/totals/hash").json()
-    rb = client.call("POST", "/admin/rebuild").json()
+    # Rebuild replays the whole log and can take minutes on a laptop: one long call, never retried
+    # (a retry would queue a second full rebuild behind the first one's lock).
+    rb = client.call("POST", "/admin/rebuild", attempts=1, timeout=1800).json()
     h_after = client.call("GET", "/totals/hash").json()
     rows_after = client.call("GET", "/totals").json()
     checks["rebuild_identical_sha256"] = {
