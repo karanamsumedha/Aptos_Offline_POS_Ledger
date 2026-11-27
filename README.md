@@ -85,6 +85,8 @@ concurrently, closes every store's day at each 02:00 boundary, and reads totals 
 
 **Results on my machine** (local Postgres 16, two uvicorn replicas):
 
+* Docker Desktop on my Windows laptop (`docker compose up`): all 8 harness checks pass at 100k events, ~513 events/s ingest, reads at 50 rps with p95 of 6.6 ms; the expected checksum `dfdba1b9…` is identical to the run on the other machine (same seed), so results are deterministic across machines. `docker compose run --rm tests`: 27 passed.
+
 * 100k run: all 8 checks pass. Ingest took 93 s (~1,200 events/s). Reads ran at 50 rps with p95 of 6 ms. 34 of 40
   cards reached exactly the 2,000 overspend limit and were flagged.
 * Chaos run: `kill -9` on api-1 in the middle of ingest, restarted 8 s later, 30k events. All checks pass. The harness
