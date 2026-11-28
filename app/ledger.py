@@ -14,6 +14,7 @@ from app.events import InvalidEvent, normalize_terminal_event, payload_sha
 
 
 def _lock(cur):
+    """Take the single ledger lock for this transaction. Released automatically at commit or rollback."""
     cur.execute("SELECT pg_advisory_xact_lock(%s)", (config.LEDGER_LOCK_KEY,))
 
 
@@ -44,6 +45,7 @@ def append_and_apply(cur, ev: dict) -> tuple[str, int | None]:
 # ---------------------------------------------------------------- terminal batches
 
 def ingest_batch(pool, raw_events: list) -> dict:
+    """Validate a terminal batch, then append and apply the valid events in ONE transaction, so readers see all of it or none."""
     results, valid = [], []
     for raw in raw_events:
         try:
@@ -71,6 +73,7 @@ def ingest_batch(pool, raw_events: list) -> dict:
 # ---------------------------------------------------------------- day close
 
 def close_day(pool, store_id: str, through: date) -> str:
+    """Close one store through a date by logging a day_close event with a deterministic id."""
     ev = {
         "event_id": f"close:{store_id}:{through.isoformat()}",
         "type": "day_close",
@@ -114,6 +117,7 @@ class Decision:
 
 
 def _card_state(cur, card_id):
+    """(balance B, reserved-by-leases R) for a card, or None if the card does not exist."""
     cur.execute(
         "SELECT funded - redeemed_online - redeemed_offline, reserved FROM giftcards WHERE card_id = %s",
         (card_id,),
@@ -122,6 +126,7 @@ def _card_state(cur, card_id):
 
 
 def issue_card(pool, card_id: str, amount: int, issue_id: str | None = None) -> Decision:
+    """Issue a card (or top it up with a new issue_id). Logged as an event like everything else."""
     ev = {"event_id": f"issue:{issue_id or card_id}", "type": "giftcard_issue", "card_id": card_id, "amount": amount}
     with pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
         _lock(cur)
@@ -130,6 +135,7 @@ def issue_card(pool, card_id: str, amount: int, issue_id: str | None = None) -> 
 
 
 def redeem_online(pool, card_id: str, redemption_id: str, amount: int, store_id: str | None) -> Decision:
+    """Exact online redemption: approve only if amount <= B - R. Retries with the same redemption_id get the same answer."""
     eid = f"online:{redemption_id}"
     with pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
         _lock(cur)
@@ -137,13 +143,23 @@ def redeem_online(pool, card_id: str, redemption_id: str, amount: int, store_id:
         prior = cur.fetchone()
         if prior:   # idempotent replay: return the original approval
             return Decision(True, "duplicate", prior[0]["amount"])
+        cur.execute("SELECT status, detail FROM online_declines WHERE redemption_id = %s", (redemption_id,))
+        declined = cur.fetchone()
+        if declined:   # idempotent replay of a decline: same answer, even if the balance has changed since
+            return Decision(False, declined[0], 0, declined[1])
         state = _card_state(cur, card_id)
         if state is None:
             return Decision(False, "unknown_card")
         balance, reserved = state
         available = balance - reserved          # leased money belongs to offline stores
         if amount > available:
-            return Decision(False, "insufficient_funds", 0, f"available={available}")
+            detail = f"available={available}"
+            cur.execute(
+                """INSERT INTO online_declines (redemption_id, card_id, amount, status, detail)
+                   VALUES (%s, %s, %s, 'insufficient_funds', %s)""",
+                (redemption_id, card_id, amount, detail),
+            )
+            return Decision(False, "insufficient_funds", 0, detail)
         ev = {"event_id": eid, "type": "giftcard_redeem_online", "card_id": card_id,
               "amount": amount, "store_id": store_id}
         append_and_apply(cur, ev)
@@ -151,6 +167,7 @@ def redeem_online(pool, card_id: str, redemption_id: str, amount: int, store_id:
 
 
 def grant_lease(pool, card_id: str, lease_id: str, store_id: str, requested: int) -> Decision:
+    """Give an offline store a slice of the card: at most min(L, B + H - R), which keeps B - R >= -H (the overspend proof)."""
     eid = f"lease:{lease_id}"
     with pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
         _lock(cur)
@@ -173,6 +190,7 @@ def grant_lease(pool, card_id: str, lease_id: str, store_id: str, requested: int
 
 
 def release_lease(pool, lease_id: str) -> Decision:
+    """End a lease after the store has uploaded its offline redemptions; the unspent part returns to the card."""
     with pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
         _lock(cur)
         cur.execute("SELECT 1 FROM giftcard_leases WHERE lease_id = %s", (lease_id,))
@@ -186,6 +204,7 @@ def release_lease(pool, lease_id: str) -> Decision:
 # ---------------------------------------------------------------- rebuild and hashing
 
 def table_hash(cur, table: str) -> str:
+    """SHA-256 over every row of a table in primary-key order. Used to prove a rebuild is identical."""
     # Hash every row in primary-key order; row::text is deterministic for these column types.
     cur.execute(
         """SELECT a.attname FROM pg_index i
@@ -202,6 +221,7 @@ def table_hash(cur, table: str) -> str:
 
 
 def hashes(pool) -> dict:
+    """Hash every read model from ONE snapshot, so the numbers are consistent with each other."""
     with pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
         cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")   # one snapshot for all tables
         per_table = {t: table_hash(cur, t) for t in projector.READ_MODEL_TABLES}
@@ -211,6 +231,7 @@ def hashes(pool) -> dict:
 
 
 def rebuild(pool) -> dict:
+    """Truncate the read models and replay the whole log through the projector. Returns hashes before and after."""
     before = hashes(pool)
     replayed = 0
     with pool.connection() as conn, conn.transaction():

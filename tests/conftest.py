@@ -18,7 +18,7 @@ def pool():
 
 def wipe(pool):
     with pool.connection() as conn:
-        conn.execute("TRUNCATE events_log, event_conflicts, " + ", ".join(projector.READ_MODEL_TABLES)
+        conn.execute("TRUNCATE events_log, event_conflicts, online_declines, " + ", ".join(projector.READ_MODEL_TABLES)
                      + " RESTART IDENTITY")
 
 

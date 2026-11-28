@@ -59,6 +59,17 @@ def test_online_redeem_replay_returns_original(pool):
     assert card(pool, "G4")[0] == 2000
 
 
+def test_online_decline_replay_returns_the_original_decline(pool):
+    ledger.issue_card(pool, "G7", 1000)
+    first = ledger.redeem_online(pool, "G7", "r-big", 1500, "S")
+    assert (first.ok, first.status) == (False, "insufficient_funds")
+    ledger.issue_card(pool, "G7", 1000, issue_id="topup")            # balance now 2,000
+    again = ledger.redeem_online(pool, "G7", "r-big", 1500, "S")       # same request id, retried
+    assert (again.ok, again.status, again.detail) == (False, "insufficient_funds", first.detail)
+    assert ledger.redeem_online(pool, "G7", "r-new", 1500, "S").ok    # a new request is judged afresh
+    assert card(pool, "G7")[0] == 500
+
+
 def test_rogue_terminal_without_lease_is_booked_and_flagged(pool):
     ledger.issue_card(pool, "G5", 1000)
     ledger.ingest_batch(pool, [offline_redeem("rogue", "G5", 900, None, "X")])

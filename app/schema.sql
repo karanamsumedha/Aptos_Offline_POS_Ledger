@@ -18,6 +18,17 @@ CREATE TABLE IF NOT EXISTS event_conflicts (
     PRIMARY KEY (event_id, payload_sha)
 );
 
+-- Declined online gift-card redemptions. A decline changes no money, so it is not an event and not a read
+-- model; it is kept so that a retried request with the same redemption_id gets the same answer back.
+CREATE TABLE IF NOT EXISTS online_declines (
+    redemption_id TEXT PRIMARY KEY,
+    card_id       TEXT   NOT NULL,
+    amount        BIGINT NOT NULL,
+    status        TEXT   NOT NULL,
+    detail        TEXT   NOT NULL,
+    declined_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 -- ---------------- Read models (rebuildable from events_log) ----------------
 CREATE TABLE IF NOT EXISTS sales (
     sale_id       TEXT PRIMARY KEY,

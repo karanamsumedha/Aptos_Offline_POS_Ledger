@@ -12,7 +12,7 @@ to an identical SHA-256.
 
 ```bash
 docker compose up --build -d                 # postgres + api-1 (:8001) + api-2 (:8002)
-docker compose run --rm tests                # 27 pytest tests against the compose Postgres
+docker compose run --rm tests                # 28 pytest tests against the compose Postgres
 docker compose run --rm harness              # 100k-event harness against both replicas -> PASS/FAIL
 ```
 
@@ -50,7 +50,7 @@ harness/    generator.py (world), run.py (load + timeline + checks), checker.py 
 | `POST /giftcards` `{card_id, amount}` | issue or top up |
 | `POST /giftcards/{id}/leases` `{lease_id, store_id, requested}` | terminal takes an offline allowance before going offline |
 | `POST /giftcards/leases/{lease_id}/release` | terminal returns the unspent lease after uploading |
-| `POST /giftcards/{id}/redeem` `{redemption_id, amount}` | exact online redemption (201 approved, 409 declined) |
+| `POST /giftcards/{id}/redeem` `{redemption_id, amount}` | exact online redemption (201 approved, 409 declined); a retry with the same `redemption_id` returns the original answer, approval or decline |
 | `GET /giftcards/{id}`, `GET /giftcards/flags` | balance, overspend, leases; flagged cards |
 | `GET /loyalty/{account}` | balance, `in_debt` status, `burn_allowed`, per-store counters |
 | `GET /parked`, `/conflicts`, `/anomalies` | operational views |
@@ -104,7 +104,7 @@ concurrently, closes every store's day at each 02:00 boundary, and reads totals 
 * One business timezone (`BUSINESS_TZ`) for all stores.
 * The overspend bound assumes terminals follow the lease protocol (redeem only within the lease, upload before
   release). Violations are booked and flagged `lease_violation`, but they can exceed `H`.
-* Declined online redemptions are not logged, so a retried decline is re-evaluated rather than replayed.
+* A declined online redemption stays declined for that `redemption_id`, even after a top-up; the till must send a new id to try again.
 * Rebuild replays row by row (~100k events in under a minute). There are no snapshots yet.
 * No authentication or authorisation.
 

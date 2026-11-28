@@ -18,6 +18,7 @@ READ_MODEL_TABLES = [
 
 
 def apply(cur, seq: int, ev: dict) -> str:
+    """Route one logged event to its handler. Called by live ingest and by rebuild, always in seq order."""
     handler = _HANDLERS[ev["type"]]
     return handler(cur, seq, ev)
 
@@ -25,6 +26,7 @@ def apply(cur, seq: int, ev: dict) -> str:
 # ---------------------------------------------------------------- store-day bookings
 
 def _closed_through(cur, store_id: str):
+    """The store's close watermark: every business day up to and including this date is closed."""
     cur.execute("SELECT closed_through FROM store_close_watermark WHERE store_id = %s", (store_id,))
     row = cur.fetchone()
     return row[0] if row else None
@@ -63,6 +65,7 @@ def _book(cur, store_id: str, origin: date, column: str, magnitude: int, net_del
 
 
 def _anomaly(cur, event_id: str, kind: str, detail: str):
+    """Record something odd but legal (double void, over-return) for people to review. Never blocks money."""
     cur.execute(
         "INSERT INTO anomalies (event_id, kind, detail) VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
         (event_id, kind, detail),
@@ -72,6 +75,7 @@ def _anomaly(cur, event_id: str, kind: str, detail: str):
 # ---------------------------------------------------------------- sales, voids, returns
 
 def _sale(cur, seq, ev):
+    """A sale adds its amount to its own business day, then releases any void/return that was waiting for it."""
     bd = business_date(parse_ts(ev["occurred_at"]))
     cur.execute(
         "INSERT INTO sales (sale_id, store_id, business_date, amount) VALUES (%s, %s, %s, %s)",
@@ -83,6 +87,7 @@ def _sale(cur, seq, ev):
 
 
 def _resolve_parked(cur, sale_id: str):
+    """Apply, in log order, the voids and returns that arrived before this sale."""
     cur.execute(
         """SELECT p.seq, l.payload FROM parked p JOIN events_log l ON l.seq = p.seq
            WHERE p.ref_sale_id = %s ORDER BY p.seq""",
@@ -97,6 +102,7 @@ def _resolve_parked(cur, sale_id: str):
 
 
 def _load_sale(cur, sale_id):
+    """(store, business_date, amount, voided, returned) for a sale, or None if it has not arrived yet."""
     cur.execute(
         "SELECT store_id, business_date, amount, voided, returned FROM sales WHERE sale_id = %s",
         (sale_id,),
@@ -105,6 +111,7 @@ def _load_sale(cur, sale_id):
 
 
 def _park(cur, seq, ev):
+    """Hold a void or return whose sale is unknown; _resolve_parked applies it when the sale arrives."""
     cur.execute(
         "INSERT INTO parked (seq, event_id, type, ref_sale_id) VALUES (%s, %s, %s, %s)",
         (seq, ev["event_id"], ev["type"], ev["sale_ref"]),
@@ -113,6 +120,7 @@ def _park(cur, seq, ev):
 
 
 def _void(cur, seq, ev):
+    """A void cancels the whole sale, so it is booked on the SALE's day (or as an adjustment if that day is closed)."""
     sale = _load_sale(cur, ev["sale_ref"])
     if sale is None:
         return _park(cur, seq, ev)
@@ -129,6 +137,7 @@ def _void(cur, seq, ev):
 
 
 def _return(cur, seq, ev):
+    """A return is money leaving the till, so it is booked on the RETURN's own day."""
     sale = _load_sale(cur, ev["sale_ref"])
     if sale is None:
         return _park(cur, seq, ev)
@@ -145,6 +154,7 @@ def _return(cur, seq, ev):
 
 
 def _day_close(cur, seq, ev):
+    """Close a store through a date: move the watermark forward and mark those days closed. Never moves backwards."""
     d = date.fromisoformat(ev["business_date"])
     store = ev["store_id"]
     current = _closed_through(cur, store)
@@ -171,10 +181,12 @@ def _day_close(cur, seq, ev):
 # ---------------------------------------------------------------- gift cards
 
 def _ensure_card(cur, card_id):
+    """Create an empty card row if this is the first event we have seen for the card."""
     cur.execute("INSERT INTO giftcards (card_id) VALUES (%s) ON CONFLICT DO NOTHING", (card_id,))
 
 
 def _recompute_overspend(cur, card_id, event_id):
+    """overspend = max(0, spent - funded); flag the event that pushed the card past zero."""
     cur.execute(
         """UPDATE giftcards
            SET overspend = GREATEST(0, redeemed_online + redeemed_offline - funded)
@@ -191,6 +203,7 @@ def _recompute_overspend(cur, card_id, event_id):
 
 
 def _giftcard_issue(cur, seq, ev):
+    """Issue or top up a card. A top-up can bring an overspent card back above zero."""
     _ensure_card(cur, ev["card_id"])
     cur.execute("UPDATE giftcards SET funded = funded + %s WHERE card_id = %s", (ev["amount"], ev["card_id"]))
     _recompute_overspend(cur, ev["card_id"], ev["event_id"])
@@ -198,6 +211,7 @@ def _giftcard_issue(cur, seq, ev):
 
 
 def _lease_grant(cur, seq, ev):
+    """Reserve part of the card for one offline store. The amount was already decided (and bounded) in ledger.grant_lease."""
     _ensure_card(cur, ev["card_id"])
     cur.execute(
         "INSERT INTO giftcard_leases (lease_id, card_id, store_id, amount) VALUES (%s, %s, %s, %s)",
@@ -208,6 +222,7 @@ def _lease_grant(cur, seq, ev):
 
 
 def _lease_release(cur, seq, ev):
+    """Store is back online: return the unspent part of its lease to the card."""
     cur.execute(
         "UPDATE giftcard_leases SET active = FALSE WHERE lease_id = %s AND active RETURNING card_id, amount - spent",
         (ev["lease_id"],),
@@ -220,6 +235,7 @@ def _lease_release(cur, seq, ev):
 
 
 def _redeem_online(cur, seq, ev):
+    """An approved online redemption. Approval already happened in ledger.redeem_online."""
     _ensure_card(cur, ev["card_id"])
     cur.execute(
         "UPDATE giftcards SET redeemed_online = redeemed_online + %s WHERE card_id = %s",
@@ -230,6 +246,7 @@ def _redeem_online(cur, seq, ev):
 
 
 def _redeem_offline(cur, seq, ev):
+    """An offline redemption uploaded later. Spend within the lease is normal; anything beyond it is booked (money is gone) but flagged."""
     card_id, amount = ev["card_id"], ev["amount"]
     _ensure_card(cur, card_id)
     covered = 0
@@ -262,6 +279,7 @@ def _redeem_offline(cur, seq, ev):
 # ---------------------------------------------------------------- loyalty (PN-counter)
 
 def _loyalty(cur, seq, ev):
+    """PN-counter: add to this store's earned or burned cell. The balance is the sum, so arrival order never matters."""
     col = "earned" if ev["type"] == "loyalty_earn" else "burned"
     cur.execute(
         f"""INSERT INTO loyalty_counters (account_id, store_id, {col}) VALUES (%s, %s, %s)
