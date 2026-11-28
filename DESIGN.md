@@ -1,104 +1,121 @@
-# P2 — Offline-first POS ledger: design
+> This is the Markdown copy of the design document. The formatted version is `DESIGN.pdf` (and `DESIGN.docx`).
 
-## 1. The hard core (named before any code)
+# Offline-First POS Ledger
 
-1. **Exactly-once effects on at-least-once delivery.** Terminals re-send, shuffle and delay events by up to 48 h.
-   A stable `event_id` plus a unique index in the event log is the only dedup mechanism. An event's effects are applied
-   in the *same transaction* that inserts it into the log, so "in the log" and "applied" can never disagree.
-2. **Determinism.** Read models must be a pure function of the log, so a rebuild gives the same SHA-256.
-   Some effects depend on order (is the day already closed? has the referenced sale arrived yet?). So the log has a
-   total order (`seq`), and the projector is the *only* code that changes read models, in both live ingest and rebuild.
-3. **Bounded offline gift-card overspend** with a hard limit that holds however many stores are offline.
-4. **Convergent loyalty balances** whatever the arrival order.
-5. **Closed days never change.** Late events become linked adjustments in the next open day.
+POS terminals in a retail chain may lose their internet connection but
+still need to handle sales, returns and other transactions, and upload
+them later: more than once, in a different order, or after the business
+day has closed. I designed the system around a central event ledger that
+first records each event, then updates the read models from it.
 
-## 2. Components
+Assumptions: every terminal event has a unique, stable event_id that is
+reused on retry; events can arrive up to 48 hours late; all stores use
+one business timezone (Asia/Kolkata); money is stored as integer minor
+units, never floats; and a terminal takes a gift-card lease before going
+offline and redeems only within it.
 
-```
- terminals (offline buffer) ──batch──►  api-1 ┐                      ┌─► events_log (append-only, seq, unique event_id)
- harness / admin / online tills ─────►  api-2 ┘── one tx per batch ──┤
-                                         │  (global advisory lock)   └─► projector ─► read models (rebuildable)
-                                         └─ closer loop (02:00 local, idempotent close events)       sales, parked, store_day_totals,
-                                                                                                    adjustments, giftcards, leases,
-                                                         Postgres 16 (single source of truth)        loyalty_counters, flags
-```
+**Proposed Architecture:**
 
-Two stateless FastAPI replicas share one Postgres. Online gift-card APIs, lease grants and day closes are not special
-cases: each is a decision taken under the lock and then *written to the log as an event*. Replay therefore never
-re-decides anything. It re-applies recorded outcomes.
+![Architecture](docs/architecture.png)
 
-## 3. Data model (all money is integer minor units, `BIGINT`)
+Two stateless FastAPI replicas share one PostgreSQL database, so either
+can serve any request. Terminals upload batches; each event is validated
+and appended to the event log.
 
-* `events_log(seq BIGSERIAL PK, event_id UNIQUE, type, store_id, occurred_at, payload JSONB, payload_sha, received_at)`:
-  the source of truth. `received_at` is diagnostic only and never read by the projector.
-* `event_conflicts`: the same `event_id` arrived with a different payload. It is recorded, not applied (the first one wins).
-* Read models (truncated and replayed by `POST /admin/rebuild`):
-  `sales(sale_id, store, business_date, amount, voided, returned)`, `parked(seq, event_id, ref_sale_id)`,
-  `store_day_totals(store, business_date, sales, returns, voids, adjustments_in, net, event_count, closed, closed_seq)`,
-  `adjustments(cause_event_id, store, origin_date, target_date, amount)`, `giftcards`, `giftcard_leases`,
-  `giftcard_flags`, `loyalty_counters(account, store, earned, burned)`, `loyalty_flags`, `anomalies`.
-  No read model holds `now()` or a serial id, so a rebuild reproduces it byte-for-byte.
+The projector is code inside each replica, not a separate service: it
+updates the read models in the same transaction as the insert. Keeping
+the log separate means any read model can be rebuilt by replaying it.
 
-**Business date** = local date of `occurred_at − 2 h` in `BUSINESS_TZ` (default Asia/Kolkata). So 01:59 Tuesday
-belongs to Monday, and Monday closes at 02:00 Tuesday.
+**Data Model and Event Storage:**
 
-## 4. Consistency model
+events_log is the source of truth: every incoming transaction is stored
+once with its event ID, type, store, timestamp, payload and a sequence
+number (seq). The other tables in the diagram are read models rebuilt
+from it; event_conflicts and online_declines record rejected requests.
 
-* **Ingest transaction:** `pg_advisory_xact_lock(LEDGER)`, then for each event:
-  `INSERT … ON CONFLICT (event_id) DO NOTHING RETURNING seq`. Only a freshly inserted row is projected, inside the
-  same transaction. A crash before commit loses both the row and its effects, and the terminal's retry is clean. A
-  replay after commit is a no-op. That is exactly-once *effect*.
-* **Why one global lock:** returns can cross stores (sale in store A, return in store B), and closes must be ordered
-  against ingest. With one writer at a time, `seq` order equals commit order equals apply order, so replay by `seq` is
-  identical to what happened live. Reads are MVCC snapshots and never wait. One batch is one transaction, so a reader
-  sees all of a batch or none of it. The measured throughput is in README; sharding by store is the next step (§7).
-* **Order independence inside a day:** sale `+a` to its day, void `−sale.a` to the *sale's* day, return `−r` to the
-  *return's* day. These are plain sums, so they commute. A return or void whose sale is missing is parked and applied
-  when the sale arrives.
-* **Day close** is a log event (`close:{store}:{date}`, idempotent id). After it, any effect whose origin day is closed
-  is booked as an adjustment into the first later day of that store that is still open, with a link to the origin day.
+**Handling Duplicate and Out-of-Order Events:**
 
-## 5. Gift cards: provable overspend bound `H`
+Duplicate events: terminals retry uploads, so the same transaction can
+arrive several times. A unique constraint on event_id means a repeat is
+not inserted or applied again. The same ID with a different payload is a
+conflict: recorded, not applied; the first event wins.
 
-Per card: `B = funded − redeemed_online − redeemed_offline` and `R = Σ(unspent part of active leases)`.
-A terminal may redeem offline **only against a lease** it obtained while online (card × store, at most `L` per lease).
+Out-of-order returns and voids: one that arrives before its sale is
+parked, not dropped, and processed when the sale arrives.
 
-| operation | rule enforced under the lock | effect on `B − R` |
-|---|---|---|
-| grant lease `g` | `g ≤ min(L, B + H − R)` | stays `≥ −H` |
-| online redeem `a` | `a ≤ B − R` (exact) | stays `≥ 0` |
-| offline redeem `s ≤ lease remaining` | (terminal rule) | unchanged (B −s, R −s) |
-| release lease | — | increases |
+**Consistency and Transaction Processing:**
 
-Invariant: `B − R ≥ −H`, and since `R ≥ 0`, overspend `= max(0, −B) ≤ H`. Example: B=3000, L=2500, H=2000. Stores X and
-Y each get 2500. Both spend it, so overspend = 2000 = H, flagged on upload. A third store is refused a lease.
-`H = 0` gives zero overspend but more refusals at the till. Raising `H` trades fraud exposure for less customer friction.
-A redemption beyond its lease (a rogue or buggy terminal, or one uploading after release) is still booked, because the
-money is already gone. It is flagged `lease_violation`, and the bound is stated only for terminals that follow the protocol.
+Inserting an event and processing it happen in one database transaction.
+For each batch the system takes a PostgreSQL advisory lock and processes
+events in sequence; only newly inserted events reach the projector. If
+anything fails before the commit, both roll back and the terminal
+retries.
 
-## 6. Loyalty
+I used one global advisory lock because returns can refer to sales from
+another store, and day-close operations must be ordered with incoming
+events. Seq order then equals apply order, so rebuilds are
+deterministic; the cost is one writer at a time.
 
-A PN-counter per `(account, store)`: earned and burned are grow-only sums, and balance = Σearned − Σburned. Addition
-commutes and dedup is by `event_id`, so every arrival order converges. **Negative balance policy:** a balance
-`< 0` is allowed (the points were already given offline). The account becomes `in_debt`, a `loyalty_flags` row
-records the event that caused it, the next earns pay the debt off first, and `burn_allowed=false` is returned to
-terminals until the balance is ≥ 0.
+**Business Day Closing and Late Adjustments:**
 
-## 7. Failure modes
+A closed day's totals must never change. The business date is the event
+time in Asia/Kolkata minus two hours (01:59 belongs to the previous
+day). At 02:00 a closer records a close event per store, with an ID
+fixed per store and date.
 
-| failure | handling |
-|---|---|
-| duplicate / retried batch | unique `event_id`, so the event is reported `duplicate` with no effect |
-| same id, different payload | `conflict` row, first write wins, visible via `/conflicts` |
-| replica killed mid-batch | the transaction rolls back and the terminal retries, so nothing is half-applied |
-| return/void before sale | parked; resolved in `seq` order when the sale arrives; `/parked` lists the rest |
-| event for a closed day | adjustment in the next open day, `adjustments.origin_date` links it |
-| both replicas run the closer | the close `event_id` is deterministic, so the second close is a duplicate |
-| read model corrupted / schema change | `POST /admin/rebuild` replays the log; the hash is compared before and after |
-| lease never released (store lost) | `POST /giftcards/leases/{id}/release` by ops; the bound still holds meanwhile |
+If a transaction arrives after its original day is closed, its effect is
+recorded as an adjustment in the next open business day, with a
+reference to the original date. A void cancels the sale, so it belongs
+to the sale's day; a return is money leaving the till, so it belongs to
+the return's own day.
 
-## 8. Deliberately left out
+**Gift-Card Overspend Protection:**
 
-Per-store timezones (one `BUSINESS_TZ`), auth, snapshots for 10 M-event rebuilds (Level 3), sharding the writer
-lock by store, line-item level detail (events carry totals), lease expiry timers (release is explicit so a late
-upload cannot break the bound), and a terminal SDK (the harness plays the terminal role).
+Offline stores could each spend a card's full balance. I used leases:
+before going offline, a terminal reserves an amount for its store and
+may redeem offline only within it. With B = card balance, R = unspent
+leased amount, L = maximum lease and H = maximum allowed overspend, the
+server enforces:
+
+- Lease grant g only if g ≤ min(L, B + H − R); online redemption a only
+  if a ≤ B − R (exact).
+
+- An offline spend inside a lease lowers B and R by the same amount, and
+  a release only raises B − R. So B − R ≥ −H always holds; since R
+  cannot be negative, overspend = max(0, −B) ≤ H.
+
+Example: balance 3000, L = 2500, H = 2000. Two stores each receive a
+2500 lease and spend it all offline: 5000 − 3000 = 2000, exactly the
+limit, and the card is flagged on upload; a third store is refused a
+lease. A redemption outside a lease is still recorded but flagged as a
+lease violation: the guarantee assumes terminals follow the lease
+protocol.
+
+**Loyalty Point Consistency:**
+
+For loyalty points I used a PN-counter: instead of one balance updated
+by every transaction, I keep separate earned and burned counters for
+each account and store, and balance = Σ earned − Σ burned. Because the
+counters only add, the final balance is the same whatever order events
+arrive in.
+
+A negative balance is allowed (points were already redeemed offline):
+the account is marked in_debt, new points clear the debt first, and
+redemptions are blocked until it is non-negative.
+
+**Failure Handling:**
+
+Duplicates, conflicts, early returns and late events are handled as
+described above. If an API replica crashes during processing, the
+transaction rolls back and the terminal retries on either replica. If
+both replicas try to close the same day, the fixed close event ID makes
+the second a duplicate. If a read model is corrupted, it is rebuilt by
+replaying the event log. If a gift-card lease is never released,
+operations can release it.
+
+**What Was Deliberately Left Out:**
+
+Per-store locks (the single global lock allows one writer at a time),
+per-store timezones, snapshots for fast rebuilds of very large logs,
+authentication and authorization, and monitoring metrics such as upload
+delay, parked events and overspend exposure.
